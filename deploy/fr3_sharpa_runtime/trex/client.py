@@ -102,7 +102,8 @@ class TrexClient:
         return self._actions(response)
 
     def fast(self, f6, deformation, expected_chunk_id):
-        response = self._request({"mode": "fast", **tactile_payload(f6, deformation)})
+        response = self._request({"mode": "fast", "chunk_id": int(expected_chunk_id),
+                                  **tactile_payload(f6, deformation)})
         if response.get("chunk_id") != expected_chunk_id:
             raise ValueError("T-Rex fast response belongs to another action chunk")
         return self._actions(response)

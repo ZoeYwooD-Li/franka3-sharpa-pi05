@@ -123,6 +123,9 @@ def main(argv=None):
     socket.setsockopt(zmq.LINGER, 0)
     socket.bind(f"tcp://127.0.0.1:{args.port}")
     print(f"T-Rex server listening on 127.0.0.1:{args.port}", flush=True)
+    # CascadedServer keeps only one tactile refinement snapshot. Tag it here
+    # so an in-flight RTC update cannot accidentally refine a newer chunk.
+    active_chunk_id = None
     try:
         while True:
             try:
@@ -130,7 +133,13 @@ def main(argv=None):
                 if not isinstance(request, dict):
                     raise ValueError("T-Rex request must be a dictionary")
                 mode = request.get("mode")
+                if mode == "fast" and request.get("chunk_id") != active_chunk_id:
+                    raise ValueError(
+                        f"Fast tactile update belongs to chunk {request.get('chunk_id')}; "
+                        f"active T-Rex chunk is {active_chunk_id}")
                 response = metadata if mode == "hello" else server.predict(mode, request)
+                if mode in ("slow", "slow_and_fast") and response.get("status") == "success":
+                    active_chunk_id = response.get("chunk_id")
             except Exception as error:
                 traceback.print_exc()
                 response = {"status": "error", "message": str(error)}
