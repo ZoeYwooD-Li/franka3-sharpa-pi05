@@ -41,7 +41,8 @@ class TrainRTCPi0(Pi0):
         noise: at.Float[at.Array, "b ah ad"] | None = None,
         prefix_actions: at.Float[at.Array, "b ah ad"] | None = None,
         prefix_length: int = 0,
-    ) -> _model.Actions:
+        capture_mode: str | None = None,
+    ):
         """Sample a chunk, optionally keeping a committed RTC prefix fixed.
 
         prefix_actions must be in this observation's normalized model action
@@ -70,11 +71,7 @@ class TrainRTCPi0(Pi0):
         if prefix_length:
             noise = jnp.where(action_prefix_mask[..., None], prefix_actions, noise)
 
-        # first fill KV cache with a forward pass of the prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        kv_cache, prefix_mask, capture = self.inference_prefix(observation, capture_mode)
 
         def step(carry):
             x_t, time = carry
@@ -94,24 +91,27 @@ class TrainRTCPi0(Pi0):
             assert full_attn_mask.shape == (
                 batch_size,
                 suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
+                prefix_mask.shape[1] + suffix_tokens.shape[1],
             )
             # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
             positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+            decoded = self.PaliGemma.llm(
                 [None, suffix_tokens],
                 mask=full_attn_mask,
                 positions=positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
+                capture=capture_mode is not None,
             )
-            assert prefix_out is None
+            suffix_out = decoded[0][1]
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
             x_next = x_t + dt * v_t
             if prefix_length:
                 x_next = jnp.where(action_prefix_mask[..., None], prefix_actions, x_next)
+            if capture_mode:
+                return (x_next, time + dt), decoded[2][1]
             return x_next, time + dt
 
         def cond(carry):
@@ -119,5 +119,8 @@ class TrainRTCPi0(Pi0):
             # robust to floating-point error
             return time >= -dt / 2
 
+        if capture_mode:
+            capture["rtc_prefix_length"] = jnp.asarray(prefix_length)
+            return self.capture_denoising(step, cond, noise, num_steps, capture_mode, capture)
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
         return x_0

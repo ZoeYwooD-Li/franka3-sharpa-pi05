@@ -60,6 +60,8 @@ class Policy(BasePolicy):
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
         self._rtc_action_repack = rtc_action_repack
+        self._recording_sampler = None
+        self._recording_sink = None
 
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
@@ -69,6 +71,15 @@ class Policy(BasePolicy):
             # JAX model setup
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
+
+    def enable_activation_capture(self, mode, sink=None, *, static_argnames=()):
+        if self._is_pytorch_model:
+            raise ValueError("This activation recorder supports the JAX pi0 sampler")
+        self._recording_sampler = nnx_utils.module_jit(
+            self._model.sample_actions, static_argnames=("capture_mode", "num_steps", *static_argnames)
+        )
+        self._recording_mode = mode
+        self._recording_sink = sink
 
     @override
     def infer(
@@ -80,6 +91,7 @@ class Policy(BasePolicy):
     ) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        recording_context = inputs.pop("_latent_context", None)
         context = None
         if rtc_context is not None:
             if self._is_pytorch_model:
@@ -133,10 +145,15 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
-        outputs = {
-            "state": inputs["state"],
-            "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
-        }
+        if self._recording_sampler is None:
+            raw_actions = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
+            capture = None
+        else:
+            sample_kwargs["num_steps"] = int(sample_kwargs.get("num_steps", 10))
+            raw_actions, capture = self._recording_sampler(
+                sample_rng_or_pytorch_device, observation, capture_mode=self._recording_mode, **sample_kwargs
+            )
+        outputs = {"state": inputs["state"], "actions": raw_actions}
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
@@ -147,6 +164,9 @@ class Policy(BasePolicy):
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }
+        if capture is not None and self._recording_sink is not None:
+            self._recording_sink(obs, recording_context, capture, raw_actions, outputs, sample_kwargs,
+                                 sample_rng_or_pytorch_device, start_time)
         if context is not None:
             outputs[_rtc.RTC_RECEIPT_KEY] = _rtc.make_receipt(context)
         return outputs

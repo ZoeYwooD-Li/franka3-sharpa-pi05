@@ -23,7 +23,12 @@ def main() -> None:
     parser.add_argument("--enable-paper-rtc", action="store_true", help="Enable Paper RTC with time-indexed short references")
     parser.add_argument("--enable-train-rtc", action="store_true", help="Use trained hard-prefix conditioning (requires training record)")
     parser.add_argument("--enable-train-paper-rtc", action="store_true", help="Paper noise/normalization with trained hard-prefix conditioning")
+    parser.add_argument("--latent-benchmark", type=int, metavar="ITERATIONS",
+                        help="Offline fixed-RNG A/B and resource report; requires --smoke-only")
     args = parser.parse_args()
+    if args.latent_benchmark is not None and (not args.smoke_only or args.latent_benchmark < 1):
+        parser.error("--latent-benchmark requires --smoke-only and at least one iteration")
+
     if args.enable_train_paper_rtc:
         if args.enable_rtc or args.enable_train_rtc or args.enable_paper_rtc:
             parser.error("Use --enable-train-paper-rtc alone")
@@ -108,6 +113,13 @@ def main() -> None:
         cropper = InteractionCropper.from_environment(config.NORM_STATS)
         attach_cropper(policy, cropper)
         metadata["interaction_crop"] = crop_capabilities(metadata["tomato_model"], cropper.locator_sha256)
+    from .latent_recording import PolicyCapture, open_writer, settings
+    recording = settings()
+    static_capture_args = ("prefix_length",) if args.enable_train_rtc else ()
+    if recording and args.latent_benchmark is None:
+        policy.enable_activation_capture(
+            recording[1], static_argnames=static_capture_args
+        )
     result = policy.infer(observation)
     from .protocol import as_finite_action_chunk
     actions = as_finite_action_chunk(result["actions"])
@@ -159,12 +171,38 @@ def main() -> None:
         print(f"RTC guided Warmup OK: 58D, {metadata['rtc_warm_infer_ms']:.1f} ms warmed model sampling", flush=True)
     metadata.update(warmed_up=True, smoke_action_shape=list(actions.shape), smoke_finite=True)
     print(f"Warmup OK: actions=(50, 58), {config.MODEL_PROFILE.name}, absolute, 30 Hz", flush=True)
+    if args.latent_benchmark is not None:
+        from .latent_benchmark import benchmark
+        contexts = {"unguided": None}
+        if args.enable_rtc:
+            contexts["guided"] = context
+        results = benchmark(policy, observation, mode=recording[1] if recording else "all_steps",
+                            static_argnames=static_capture_args, iterations=args.latent_benchmark,
+                            contexts=contexts)
+        metadata["latent_benchmark"] = results
+        print(json.dumps(results, indent=2))
+        if not all(result["actions_match"] for result in results.values()):
+            if args.report:
+                args.report.parent.mkdir(parents=True, exist_ok=True)
+                args.report.write_text(json.dumps(metadata, indent=2) + "\n")
+            raise RuntimeError("Latent recording changed policy output beyond A/B tolerances")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(metadata, indent=2) + "\n")
     if args.smoke_only:
         return
-    timed_server_class(WebsocketPolicyServer)(TimedPolicy(policy), host="127.0.0.1", port=args.port, metadata=metadata).serve_forever()
+    writer = open_writer("policy", metadata={"policy": metadata}) if recording else None
+    if recording and writer is None:
+        raise RuntimeError("Could not open episode policy recording")
+    if writer:
+        policy._recording_sink = PolicyCapture(writer, default_prompt, policy._model.image_keys)
+    try:
+        timed_server_class(WebsocketPolicyServer)(
+            TimedPolicy(policy), host="127.0.0.1", port=args.port, metadata=metadata
+        ).serve_forever()
+    finally:
+        if writer:
+            writer.close()
 
 
 if __name__ == "__main__":

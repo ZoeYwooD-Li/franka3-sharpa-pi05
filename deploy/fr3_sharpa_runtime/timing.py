@@ -11,8 +11,9 @@ class TimedPolicy:
         timing = {"server_receive_monotonic_ns": self.received_ns,
                   "policy_inference_start_monotonic_ns": time.monotonic_ns()}
         original = {}
+        sampler = "_recording_sampler" if getattr(self.policy, "_recording_sampler", None) else "_sample_actions"
         for attr, label in (("_input_transform", "preprocessing"),
-                            ("_sample_actions", "model_sampling"),
+                            (sampler, "model_sampling"),
                             ("_output_transform", "postprocessing")):
             function = getattr(self.policy, attr)
             original[attr] = function

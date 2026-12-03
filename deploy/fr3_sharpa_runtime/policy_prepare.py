@@ -208,7 +208,9 @@ def prepare_and_run_chunks(infer, acquire_after, transport, initial_observation,
                                            "execute_steps": execute_steps,
                                            "prediction_clip_rad": prediction_clip_rad,
                                            "execute_speed_scale": execute_speed_scale,
-                                           "approach_speed_rad_s": speed_rad_s})
+                                           "approach_speed_rad_s": speed_rad_s,
+                                           **({"latent_inference_id": metadata["latent_inference_id"]}
+                                              if "latent_inference_id" in metadata else {})})
             if completed.get("status") != "PASS":
                 raise RuntimeError("Chunk failed; further inference stopped")
             command_duration = time.monotonic() - command_started
@@ -227,6 +229,12 @@ def prepare_and_run_chunks(infer, acquire_after, transport, initial_observation,
             if trace_writer is not None:
                 event("post_chunk_observation")
                 next_observation = acquire_after(completed)
+                if "latent_inference_id" in metadata:
+                    from .latent_recording import process_writer
+                    recorder = process_writer("runtime")
+                    if recorder:
+                        recorder.submit("next_observation", next_observation,
+                                        inference_id=metadata["latent_inference_id"])
                 trace_writer.finish_chunk(trace_path, observation_after=next_observation,
                     command_duration_s=command_duration,
                     end_to_end_duration_s=time.monotonic()-command_started,

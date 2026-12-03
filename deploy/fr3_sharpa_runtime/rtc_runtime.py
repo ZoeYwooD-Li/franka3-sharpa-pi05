@@ -84,6 +84,8 @@ def run_rtc(runtime, observe, worker, first, initial_observation, args, *, clock
                 "execute_speed_scale": args.execute_speed_scale,
                 "approach_speed_rad_s": args.prepare_speed_rad_s,
                 "events_path": str(directory / "control.jsonl"),
+                **({"latent_inference_id": metadata["latent_inference_id"]}
+                   if "latent_inference_id" in metadata else {}),
             }
         )
         accepted = 1
@@ -98,6 +100,8 @@ def run_rtc(runtime, observe, worker, first, initial_observation, args, *, clock
                         "actions": actions.tolist(),
                         "prediction_clip_rad": args.prediction_clip_rad,
                         "receipt": receipt,
+                        **({"latent_inference_id": metadata["latent_inference_id"]}
+                           if "latent_inference_id" in metadata else {}),
                     }
                 )
                 accepted += 1

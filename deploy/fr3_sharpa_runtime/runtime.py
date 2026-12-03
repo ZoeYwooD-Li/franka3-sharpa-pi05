@@ -117,6 +117,23 @@ class SharpaRuntime:
         clean = validate_observation(observation)
         clean["_crop_context"] = {"source_monotonic_ns": observation.get("_captured_monotonic_ns"),
                                   "session": self.crop_session, "topic_stamp_ns": observation.get("_topic_stamp_ns", {})}
+        recorder = None
+        if os.environ.get("SHARPA_ENABLE_LATENT_RECORDING") == "1":
+            from .latent_recording import process_writer
+            recorder = process_writer("runtime")
+        inference_id = uuid.uuid4().hex if recorder else None
+        if inference_id:
+            clean["_latent_context"] = {
+                "inference_id": inference_id,
+                "captured_monotonic_ns": observation.get("_captured_monotonic_ns"),
+                "topic_stamp_ns": observation.get("_topic_stamp_ns", {}),
+                "alignment": observation.get("_alignment"),
+                "task": observation.get("_task_record"),
+                "rtc_token": (rtc_context.get("token") if isinstance(rtc_context, dict)
+                              else getattr(rtc_context, "token", None)),
+            }
+            recorder.submit("request", dict(clean["_latent_context"], state=clean["observation/state"]),
+                            inference_id=inference_id)
         if self.four_view_recording is not None:
             clean["_crop_context"]["record_roi"] = True
         timing["client_preprocessing_ms"] = (time.monotonic_ns()-start)/1e6
@@ -178,4 +195,10 @@ class SharpaRuntime:
         timing["action_adapter_end_monotonic_ns"] = time.monotonic_ns()
         remaining(response_timeout)
         self.last_timing = timing
+        if recorder:
+            from .execution_trace import adapted_actions
+            metadata = {**metadata, "latent_inference_id": inference_id}
+            recorder.submit("adapted_chunk", {"session_id": session_id, "timing": timing,
+                            "policy_capture_id": result.get("latent_inference_id"),
+                            "commands": adapted_actions(chunk)}, inference_id=inference_id)
         return metadata, actions, chunk

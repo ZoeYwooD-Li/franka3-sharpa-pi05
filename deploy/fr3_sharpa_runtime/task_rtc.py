@@ -125,6 +125,8 @@ class TaskRTC:
                 observation_age_ms=(time.monotonic_ns() - observation["_captured_monotonic_ns"]) / 1e6,
             )
             raise
+        if "latent_inference_id" in result[0]:
+            ticket["latent_inference_id"] = result[0]["latent_inference_id"]
         self.policy_duration = self.clock() - policy_started
         actions = as_finite_action_chunk(result[1])
         if context is None and not 0 <= time.monotonic_ns() - observation["_captured_monotonic_ns"] <= 200_000_000:
@@ -282,7 +284,7 @@ class TaskRTC:
                 if not initial_start and state == "SWITCHING" and self.streaming:
                     if context is not None:
                         raise ValueError("Cross-stage first chunk cannot use old RTC guidance")
-                    installed = self.backend.handoff(actions, self.boundary, captured)
+                    installed = self.backend.handoff(actions, {**self.boundary, **recording_id(ticket)}, captured)
                     if installed.get("rejected") is True and installed.get("token") == self.boundary["token"]:
                         c.data["inference_status"] = "discarded"
                         self.record("online_switch_rejected", inference_request_id=ticket["request_id"],
@@ -475,6 +477,10 @@ class TaskRTC:
             (self.directory / "task-run.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
 
 
+def recording_id(request):
+    return {"latent_inference_id": request["latent_inference_id"]} if "latent_inference_id" in request else {}
+
+
 class SDKTaskBackend:
     """Only the task coordinator touches this worker. No IPC thread sends motion."""
 
@@ -501,6 +507,7 @@ class SDKTaskBackend:
                 task_epoch=ticket["stage_version"],
                 task_request_id=ticket["request_id"],
                 strict_start=strict_start,
+                **recording_id(ticket),
             ),
             # The optional existing low-speed approach can take several seconds.
             timeout=2 if strict_start else 180,
@@ -533,6 +540,7 @@ class SDKTaskBackend:
                 prediction_clip_rad=self.args.prediction_clip_rad,
                 task_epoch=ticket["stage_version"],
                 task_request_id=ticket["request_id"],
+                **recording_id(ticket),
             ),
             timeout=1,
         )
@@ -552,6 +560,7 @@ class SDKTaskBackend:
                 operation="stream_handoff",
                 actions=actions.tolist(),
                 ticket=ticket,
+                **recording_id(ticket),
                 prediction_clip_rad=self.args.prediction_clip_rad,
             ),
             timeout=0.5,

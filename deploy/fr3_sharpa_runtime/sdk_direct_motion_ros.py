@@ -57,6 +57,7 @@ def main() -> None:
     hand_pubs = None
     feedback_stop = threading.Event()
     feedback_thread = None
+    tactile_thread = None
     ros_executor = None
     ros_spin_thread = None
     session_id = f"openpi-sdk-direct-{uuid.uuid4().hex}"
@@ -67,6 +68,16 @@ def main() -> None:
     stream_log = None
     stream_last_command = None
     entry_bridge_until = None
+    from .latent_recording import process_writer
+    latent = process_writer("motion")
+    active_inference_id = None
+    handoff_inference_id = None
+
+    def record_candidate(request, actions, *, state):
+        if latent:
+            latent.submit("postprocessed_chunk", {"actions": actions, "state": state,
+                          "operation": request["operation"], "control_frequency_hz": 30},
+                          inference_id=request.get("latent_inference_id"))
 
     def stream_event(name, **fields):
         if stream_log is not None:
@@ -87,7 +98,7 @@ def main() -> None:
         validate_action_ranges(actions, check_slew=False)
         return actions, clipping
 
-    def publish_frame(values: np.ndarray) -> None:
+    def publish_frame(values: np.ndarray, *, measured=None, candidate_id=None, phase=None) -> None:
         nonlocal sequence
         stamp = node.get_clock().now().nanoseconds
         if stamp <= 0:
@@ -99,6 +110,12 @@ def main() -> None:
         arm.sequence = sequence
         arm_pub.publish(arm)
         publish_targets(values, stamp)
+        if latent:
+            latent.submit("command_sent", {
+                "executed_action": np.array(values), "sequence": sequence, "ros_ns": stamp,
+                "measured_before_dispatch": measured, "bridge_candidate_id": candidate_id,
+                "phase": phase, "control_frequency_hz": 30,
+            }, inference_id=active_inference_id)
         sequence += 1
 
     def fresh_feedback():
@@ -174,6 +191,12 @@ def main() -> None:
 
         feedback_thread = threading.Thread(target=publish_feedback, daemon=True)
         feedback_thread.start()
+        if latent:
+            try:
+                from .latent_tactile import start_sdk_tactile
+                tactile_thread = start_sdk_tactile(executor, feedback_stop)
+            except Exception as error:
+                stderr(f"WARNING: latent SDK tactile capture unavailable: {error}")
         from rclpy.executors import MultiThreadedExecutor
         ros_executor = MultiThreadedExecutor(num_threads=2)
         ros_executor.add_node(node)
@@ -192,6 +215,7 @@ def main() -> None:
                     entry_bridge_tick = entry_bridge_until is not None and stream_tick <= entry_bridge_until
                     previous_handoff_token = stream.applied_token if args.online_task_handoff else None
                     sample_time = max(stream.installed_at, stream_tick) if entry_bridge_tick and not handover_tick else now
+                    bridging = latent is not None and args.online_task_handoff and stream.bridge is not None
                     target = stream.sample(sample_time)
                     command = (command_limiter.step_toward(stream_last_command, target)
                                if command_limiter is not None else target)
@@ -202,7 +226,15 @@ def main() -> None:
                         from .stage_handoff import validate_command_step
                         validate_command_step(stream_last_command, command, gateway_speed)
                     executor.send(command[LEFT_SHARPA_SLICE], command[RIGHT_SHARPA_SLICE])
-                    publish_frame(command)
+                    if latent:
+                        publish_frame(command, measured=current.state,
+                                      candidate_id=handoff_inference_id if bridging else None,
+                                      phase=stream.phase(now))
+                        if args.online_task_handoff and stream.applied_token != previous_handoff_token:
+                            active_inference_id = handoff_inference_id
+                            handoff_inference_id = None
+                    else:
+                        publish_frame(command)
                     stream_last_command = command.copy()
                     if args.online_task_handoff:
                         stream.mark_dispatched(now, command)
@@ -231,6 +263,7 @@ def main() -> None:
             if stream is not None and operation not in {"stream_status", "stream_snapshot", "stream_install", "stream_stop", "stream_switch", "stream_handoff", "close"}:
                 raise ValueError("Cannot mix serial motion operations with an active RTC stream")
             if operation == "stream_start":
+                active_inference_id = request.get("latent_inference_id")
                 from .rtc_stream import RTCTimeline
                 if args.online_task_handoff:
                     from .stage_handoff import StageTimeline
@@ -260,6 +293,7 @@ def main() -> None:
                         validate_action_ranges(target_chunk(frame), check_slew=False)
                     executor.send(frame[LEFT_SHARPA_SLICE], frame[RIGHT_SHARPA_SLICE])
                     publish_frame(frame)
+                record_candidate(request, actions, state="starting")
                 play_command_frames(frames, send_initial, fresh_feedback)
                 if recording.enabled:
                     recording.start()
@@ -314,6 +348,8 @@ def main() -> None:
                     stream_event("handoff_rejected", **result)
                     print(json.dumps({"status": "PASS", **result}), file=protocol, flush=True)
                     continue
+                handoff_inference_id = request.get("latent_inference_id")
+                record_candidate(request, actions, state="armed")
                 stream_event("handoff_armed", **result, clipping=clipping_report)
                 print(json.dumps({"status": "PASS", **result}), file=protocol, flush=True)
             elif operation == "stream_install":
@@ -342,6 +378,8 @@ def main() -> None:
                     validate_window(np.stack((stream_last_command, stream.sample(time.monotonic()))))
                 steps = result.get("entry_bridge_steps", 0)
                 entry_bridge_until = stream.installed_at + steps / stream.node_hz if steps else None
+                active_inference_id = request.get("latent_inference_id")
+                record_candidate(request, actions, state="installed")
                 stream_event("install", **result, receipt=request["receipt"], clipping=clipping_report)
                 print(json.dumps({"status": "PASS", **result}), file=protocol, flush=True)
             elif operation == "stream_stop":
@@ -351,6 +389,8 @@ def main() -> None:
                 stream_event("stop", **result)
                 stream.invalidate()
                 stream = None
+                active_inference_id = None
+                handoff_inference_id = None
                 stream_log.close()
                 stream_log = None
                 print(json.dumps({"status": "PASS", "published": True, **result}), file=protocol, flush=True)
@@ -438,6 +478,7 @@ def main() -> None:
                                   "policy_first_target": target.tolist(),
                                   "frames": sequence}), file=protocol, flush=True)
             elif operation == "chunk":
+                active_inference_id = request.get("latent_inference_id")
                 actions = as_finite_action_chunk(np.asarray(request["actions"], dtype=np.float32))
                 execute_steps = request.get("execute_steps", 50)
                 actions, clipping_report = clip_hand_predictions(
@@ -468,9 +509,14 @@ def main() -> None:
                     executor.send(frame[LEFT_SHARPA_SLICE], frame[RIGHT_SHARPA_SLICE])
                     publish_frame(frame)
 
+                record_candidate(request, actions, state="executing")
                 play_task_frames(frames, bridge_frames, send_chunk_frame, fresh_feedback, recording,
                                  resume=executor.resume_stream)
                 end_feedback = fresh_feedback()
+                if latent:
+                    latent.submit("state_after_chunk", {"joint_state": end_feedback.state},
+                                  inference_id=active_inference_id)
+                active_inference_id = None
                 error_by_group = {
                     name: float(np.max(np.abs(end_feedback.state[part] - selected[-1, part])))
                     for name, part in (("left_arm", slice(0, 7)), ("left_hand", LEFT_SHARPA_SLICE),
@@ -529,6 +575,8 @@ def main() -> None:
                 shutdown_report = {"status": "FAIL", "error": str(error)}
                 stderr(f"[sharpa-shutdown] ERROR 失能确认异常，双手状态未确认: {error}")
             save_shutdown_report(shutdown_report)
+            if tactile_thread is not None:
+                tactile_thread.join(timeout=0.1)
             try:
                 if stream_log is not None:
                     stream_log.close()

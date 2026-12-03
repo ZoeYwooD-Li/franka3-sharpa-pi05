@@ -24,7 +24,9 @@ def _rtc_guided_velocity(
     rtc_actions: jax.Array,
     rtc_weights: jax.Array,
     rtc_max_guidance_weight: jax.Array | float,
-) -> jax.Array:
+    *,
+    capture: bool = False,
+):
     """Applies real-time chunking guidance to a reverse-time flow velocity.
 
     This repository samples from noise at ``time=1`` to clean actions at
@@ -37,10 +39,11 @@ def _rtc_guided_velocity(
     time = jnp.asarray(time, dtype=x_t.dtype)
 
     def estimate_clean_actions(actions):
-        velocity = velocity_fn(actions)
-        return actions - time * velocity, velocity
+        output = velocity_fn(actions)
+        velocity = output[0] if capture else output
+        return actions - time * velocity, output
 
-    clean_actions, clean_actions_vjp, velocity = jax.vjp(estimate_clean_actions, x_t, has_aux=True)
+    clean_actions, clean_actions_vjp, output = jax.vjp(estimate_clean_actions, x_t, has_aux=True)
     error = jnp.asarray((rtc_actions - clean_actions) * rtc_weights, dtype=clean_actions.dtype)
     correction = clean_actions_vjp(error)[0]
 
@@ -58,7 +61,10 @@ def _rtc_guided_velocity(
     )
     guidance_weight = jnp.minimum(jnp.maximum(guidance_weight, 0.0), max_guidance_weight)
 
-    return velocity - guidance_weight * correction
+    if capture:
+        velocity, layers = output
+        return velocity - guidance_weight * correction, layers
+    return output - guidance_weight * correction
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -148,16 +154,17 @@ class Pi0(_model.BaseModel):
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
 
-    @at.typecheck
-    def embed_prefix(
-        self, obs: _model.Observation
-    ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+    def embed_prefix(self, obs: _model.Observation, *, capture=False):
         input_mask = []
         ar_mask = []
         tokens = []
+        vision = {}
         # embed images
         for name in getattr(self, "image_keys", tuple(obs.images)):
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+            image_tokens, image_outputs = self.PaliGemma.img(obs.images[name], train=False)
+            if capture:
+                blocks = image_outputs["encoder"]
+                vision[name] = jnp.stack([blocks[key]["+mlp"] for key in sorted(blocks) if key.startswith("block")])
 
             tokens.append(image_tokens)
             input_mask.append(
@@ -180,6 +187,8 @@ class Pi0(_model.BaseModel):
         tokens = jnp.concatenate(tokens, axis=1)
         input_mask = jnp.concatenate(input_mask, axis=1)
         ar_mask = jnp.array(ar_mask)
+        if capture:
+            return tokens, input_mask, ar_mask, vision
         return tokens, input_mask, ar_mask
 
     @at.typecheck
@@ -275,7 +284,8 @@ class Pi0(_model.BaseModel):
         rtc_actions: at.Float[at.Array, "b ah ad"] | None = None,
         rtc_weights: at.Float[at.Array, "b ah 1"] | None = None,
         rtc_max_guidance_weight: float | at.Float[at.Array, ""] = 5.0,
-    ) -> _model.Actions:
+        capture_mode: str | None = None,
+    ):
         observation = _model.preprocess_observation(None, observation, train=False, image_keys=getattr(self, "image_keys", _model.IMAGE_KEYS))
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -296,11 +306,7 @@ class Pi0(_model.BaseModel):
             if jnp.shape(rtc_max_guidance_weight) != ():
                 raise ValueError("rtc_max_guidance_weight must be a scalar")
 
-        # first fill KV cache with a forward pass of the prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        kv_cache, prefix_mask, capture = self.inference_prefix(observation, capture_mode)
 
         def velocity(x_t, time):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
@@ -318,20 +324,22 @@ class Pi0(_model.BaseModel):
             assert full_attn_mask.shape == (
                 batch_size,
                 suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
+                prefix_mask.shape[1] + suffix_tokens.shape[1],
             )
             # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
             positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+            decoded = self.PaliGemma.llm(
                 [None, suffix_tokens],
                 mask=full_attn_mask,
                 positions=positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
+                capture=capture_mode is not None,
             )
-            assert prefix_out is None
-            return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            suffix_out = decoded[0][1]
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            return (v_t, decoded[2][1]) if capture_mode else v_t
 
         def step(carry):
             x_t, time = carry
@@ -347,8 +355,12 @@ class Pi0(_model.BaseModel):
                     rtc_actions,
                     rtc_weights,
                     rtc_max_guidance_weight,
+                    capture=capture_mode is not None,
                 )
 
+            if capture_mode:
+                v_t, layers = v_t
+                return (x_t + dt * v_t, time + dt), layers
             return x_t + dt * v_t, time + dt
 
         def cond(carry):
@@ -356,5 +368,57 @@ class Pi0(_model.BaseModel):
             # robust to floating-point error
             return time >= -dt / 2
 
+        if capture_mode:
+            return self.capture_denoising(step, cond, noise, num_steps, capture_mode, capture)
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
         return x_0
+
+    def inference_prefix(self, observation, capture_mode):
+        prefix = self.embed_prefix(observation, capture=capture_mode is not None)
+        tokens, mask, ar_mask = prefix[:3]
+        positions = jnp.cumsum(mask, axis=1) - 1
+        output = self.PaliGemma.llm(
+            [tokens, None], mask=make_attn_mask(mask, ar_mask), positions=positions,
+            capture=capture_mode is not None,
+        )
+        capture = {}
+        if capture_mode:
+            capture = {
+                "vision": prefix[3],
+                "vlm": output[2][0],
+                "prefix_mask": mask,
+                "prefix_positions": positions,
+                "model_observation": {
+                    "images": observation.images,
+                    "image_masks": observation.image_masks,
+                    "state": observation.state,
+                    "tokenized_prompt": observation.tokenized_prompt,
+                    "tokenized_prompt_mask": observation.tokenized_prompt_mask,
+                },
+            }
+        return output[1], mask, capture
+
+    def capture_denoising(self, step, cond, noise, num_steps, mode, capture):
+        # Keep the sampler's original while predicate and Euler update. Static
+        # output buffers make capture compatible with JIT and RTC's VJP.
+        if mode not in ("all_steps", "final_step") or num_steps <= 0:
+            raise ValueError("Invalid activation capture mode or denoising step count")
+        slots = num_steps if mode == "all_steps" else 1
+        layer_count = capture["vlm"].shape[0]
+        token_count = self.action_horizon + int(not self.pi05)
+        shape = (slots, layer_count, noise.shape[0], token_count, self.action_in_proj.out_features)
+        hidden = jnp.zeros(shape, dtype=capture["vlm"].dtype)
+
+        def write_step(carry):
+            state, count, layers, times = carry
+            updated, block_outputs = step(state)
+            slot = count if mode == "all_steps" else 0
+            return updated, count + 1, layers.at[slot].set(block_outputs), times.at[slot].set(state[1])
+
+        (actions, _), count, hidden, times = jax.lax.while_loop(
+            lambda carry: cond(carry[0]), write_step,
+            ((noise, 1.0), jnp.int32(0), hidden, jnp.zeros(slots, dtype=jnp.float32)),
+        )
+        step_ids = jnp.arange(slots) if mode == "all_steps" else jnp.reshape(count - 1, (1,))
+        return actions, {**capture, "action_expert": hidden, "flow_times": times,
+                         "denoising_steps": step_ids, "denoising_count": count}
